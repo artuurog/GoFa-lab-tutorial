@@ -26,6 +26,8 @@ EGM/                           Minimal EGM waypoint example
   egm_waypoints.py             Python UDP server that streams the waypoints to the robot
   egm.proto                    EGM protobuf definition
   egm_pb2.py                   Python bindings generated from egm.proto
+ForceControl/                  Minimal Force Control example
+  FC_Push.modx                 RAPID module: pushes on a surface along tool Z and logs the contact force
 ```
 
 ## Safety boundary
@@ -75,6 +77,16 @@ Requires the EGM option and a UdpUc device on the controller (remote port 6510).
 1. Activate the conda environment from [Python environment](#python-environment).
 1. Run `python EGM/egm_waypoints.py` first.
 1. Then start `EGM/EGM_Waypoints.modx` on the controller.
+
+### Force Control
+
+Requires the Force Control option (Force Control Standard) and a configured, calibrated force/torque sensor.
+
+1. Teach `above` a few mm above the surface, with the tool Z axis pointing into it, and check the `fcTool` load data.
+1. Load and run `ForceControl/FC_Push.modx`. The robot calibrates the sensor in free space, searches for the surface with a small force (`F_SEARCH`), pushes with `F_PUSH` for `HOLD_TIME`, then retracts.
+1. Every sample (time, forces, torques, TCP travel) is written to `HOME:/fc_push.csv`. Mean and max |Fz| are printed on the FlexPendant.
+
+The run aborts and retracts if |Fz| exceeds `F_MAX`, the TCP travels more than `MAX_TRAVEL`, or no contact is found within `SEARCH_TIMEOUT`.
 
 ## RobotStudio stations
 

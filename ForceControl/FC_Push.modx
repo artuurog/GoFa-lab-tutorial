@@ -1,0 +1,221 @@
+MODULE FC_Push
+
+    ! Push on a surface with Force Control and measure the interaction force.
+    !
+    ! Requires: the Force Control option (Force Control Standard) and a configured,
+    ! calibrated 6-axis force/torque sensor. Check with the instructor that both are
+    ! installed before running on the real robot.
+    !
+    ! Sequence:
+    !   1. Position control: move to a point a few mm ABOVE the surface (fine).
+    !   2. FCCalib: zero the sensor with the tool load, robot still, NOT in contact.
+    !   3. FCAct:   switch to force control, force frame = tool frame.
+    !   4. Search:  small reference force along tool Z until contact is measured.
+    !   5. Push:    target reference force for HOLD_TIME, sampling the force.
+    !   6. FCRefStop + FCDeact, back to position control, retract.
+    !
+    ! Every sample goes to a CSV file in HOME: and a summary is printed on the FlexPendant.
+    !
+    ! Force direction: the reference force acts along the tool Z axis, which must point
+    ! out of the tool INTO the surface (true for orientation [0,0,1,0] with this tool).
+    ! Thresholds use |Fz|. Check the sign of the logged fz with a light first run.
+    !
+    ! Safety: under force control the robot moves until it MEASURES the force. In free
+    ! space it keeps moving along tool Z, so the search is bounded by MAX_TRAVEL and
+    ! SEARCH_TIMEOUT, and the whole run by F_MAX.
+
+    ! ---------------- Configuration ----------------
+    ! PLACEHOLDER targets and tool - teach/validate for your cell before use.
+    ! "above" must be a few mm above the surface, with the tool Z axis pointing into it.
+    LOCAL CONST robtarget home  := [[-300, 150, 400], [0, 0, 1, 0], [0, 0, 0, 0], [9E9, 9E9, 9E9, 9E9, 9E9, 9E9]];
+    LOCAL CONST robtarget above := [[-400, 300, 250], [0, 0, 1, 0], [0, 0, 0, 0], [9E9, 9E9, 9E9, 9E9, 9E9, 9E9]];
+    ! The load (mass, centre of gravity) must be correct: FCCalib uses it to remove gravity.
+    LOCAL PERS tooldata fcTool:=[TRUE,[[0,0,117.85],[0.966,0,0,0.259]],[0.59,[0.15,0.01,57.98],[1,0,0,0],0,0,0]];
+
+    LOCAL CONST num F_SEARCH := 5;          ! [N]  reference force while searching for the surface
+    LOCAL CONST num F_CONTACT := 3;         ! [N]  measured |Fz| that counts as contact (< F_SEARCH)
+    LOCAL CONST num F_PUSH := 20;           ! [N]  reference force while pushing
+    LOCAL CONST num F_MAX := 40;            ! [N]  abort if the measured |Fz| exceeds this
+    LOCAL CONST num MAX_TRAVEL := 30;       ! [mm] abort if the TCP moves further than this from "above"
+    LOCAL CONST num SEARCH_TIMEOUT := 10;   ! [s]  abort if no contact within this time
+    LOCAL CONST num HOLD_TIME := 3;         ! [s]  duration of the push
+    LOCAL CONST num SETTLE_TIME := 0.5;     ! [s]  start of the push left out of the statistics
+    LOCAL CONST num SAMPLE_TIME := 0.02;    ! [s]  wait between samples (the real rate is lower: see t_s)
+    LOCAL CONST num RETRACT_DIST := 20;     ! [mm] retract along -Z tool after the push
+    LOCAL CONST string LOG_FILE := "fc_push.csv";
+
+    ! ---------------- Data ----------------
+    LOCAL VAR iodev logFile;
+    LOCAL VAR clock fcClock;
+    LOCAL VAR forcevector force;            ! [fx, fy, fz, tx, ty, tz] in N and Nm, tool frame
+    LOCAL VAR pos startPos;
+    LOCAL VAR num travel := 0;              ! [mm] TCP distance from startPos
+    LOCAL VAR bool fcActive := FALSE;
+    LOCAL VAR bool refActive := FALSE;
+    LOCAL VAR errnum ERR_FC_ABORT := -1;
+    LOCAL VAR string abortMsg := "";
+
+    ! Statistics of the push phase (after SETTLE_TIME)
+    LOCAL VAR num nSamples := 0;
+    LOCAL VAR num sumFz := 0;
+    LOCAL VAR num maxFz := 0;
+
+    ! ---------------- Main ----------------
+    LOCAL PROC main()
+        BookErrNo ERR_FC_ABORT;
+        fcActive := FALSE;
+        refActive := FALSE;
+        nSamples := 0;
+        sumFz := 0;
+        maxFz := 0;
+
+        ! 1. Position control to the start point, stopping exactly above the surface.
+        MoveJ home, v100, fine, fcTool;
+        MoveL above, v50, fine, fcTool;
+        startPos := CPos(\Tool:=fcTool \WObj:=wobj0);
+
+        ! 2. Zero the sensor: robot still, tool NOT touching anything.
+        FCCalib fcTool.tload;
+
+        Open "HOME:" \File:=LOG_FILE, logFile \Write;
+        Write logFile, "t_s,phase,fx_N,fy_N,fz_N,tx_Nm,ty_Nm,tz_Nm,travel_mm";
+        ClkReset fcClock;
+        ClkStart fcClock;
+
+        ! 3. Force control on. Force frame = tool frame, so \Fz acts along tool Z.
+        FCAct fcTool \WObj:=wobj0 \ForceFrameRef:=FC_REFFRAME_TOOL;
+        fcActive := TRUE;
+
+        ! 4. and 5.
+        SearchSurface;
+        PushHold;
+
+        ! 6. Back to position control and away from the surface.
+        StopForceControl;
+        Close logFile;
+        Retract;
+        MoveJ home, v100, fine, fcTool;
+
+        PrintSummary;
+        TPWrite "Sequence finished.";
+
+    ERROR
+        IF ERRNO = ERR_FC_ABORT THEN
+            TPWrite "FC push aborted: " + abortMsg;
+        ELSE
+            TPWrite "FC push error, ERRNO = " \Num:=ERRNO;
+        ENDIF
+        ! Always leave force control and close the log before stopping.
+        IF fcActive THEN
+            StopForceControl;
+            Retract;
+        ENDIF
+        Close logFile;
+        IF ERRNO = ERR_FC_ABORT THEN
+            RETURN;
+        ENDIF
+        RAISE;
+    ENDPROC
+
+    ! ---------------- Phases ----------------
+    ! Small reference force: the robot moves along tool Z until it touches the surface.
+    LOCAL PROC SearchSurface()
+        VAR num tStart;
+
+        FCRefForce \Fz:=F_SEARCH;
+        FCRefStart;
+        refActive := TRUE;
+        tStart := ClkRead(fcClock);
+
+        SampleForce "search";
+        WHILE Abs(force.zforce) < F_CONTACT DO
+            IF ClkRead(fcClock) - tStart > SEARCH_TIMEOUT THEN
+                AbortPush "no contact within SEARCH_TIMEOUT";
+            ENDIF
+            WaitTime SAMPLE_TIME;
+            SampleForce "search";
+        ENDWHILE
+
+        FCRefStop;
+        refActive := FALSE;
+        TPWrite "Contact at travel [mm]: " \Num:=travel;
+    ENDPROC
+
+    ! Target reference force for HOLD_TIME, sampling and accumulating statistics.
+    LOCAL PROC PushHold()
+        VAR num tStart;
+        VAR num tPush := 0;
+
+        FCRefForce \Fz:=F_PUSH;
+        FCRefStart;
+        refActive := TRUE;
+        tStart := ClkRead(fcClock);
+
+        WHILE tPush < HOLD_TIME DO
+            WaitTime SAMPLE_TIME;
+            SampleForce "push";
+            tPush := ClkRead(fcClock) - tStart;
+            IF tPush >= SETTLE_TIME THEN
+                Incr nSamples;
+                sumFz := sumFz + Abs(force.zforce);
+                IF Abs(force.zforce) > maxFz THEN
+                    maxFz := Abs(force.zforce);
+                ENDIF
+            ENDIF
+        ENDWHILE
+
+        FCRefStop;
+        refActive := FALSE;
+    ENDPROC
+
+    ! ---------------- Helpers ----------------
+    ! Read the contact force (gravity of the tool removed), log it and check the limits.
+    LOCAL PROC SampleForce(string phase)
+        force := FCGetForce(\Tool:=fcTool \ContactForce);
+        travel := Distance(startPos, CPos(\Tool:=fcTool \WObj:=wobj0));
+
+        ! RAPID strings hold max 80 characters: write the line in parts.
+        Write logFile, NumToStr(ClkRead(fcClock), 3) + "," + phase + "," \NoNewLine;
+        Write logFile, NumToStr(force.xforce, 2) + "," + NumToStr(force.yforce, 2) + "," + NumToStr(force.zforce, 2) + "," \NoNewLine;
+        Write logFile, NumToStr(force.xtorque, 3) + "," + NumToStr(force.ytorque, 3) + "," + NumToStr(force.ztorque, 3) + "," \NoNewLine;
+        Write logFile, NumToStr(travel, 2);
+
+        IF Abs(force.zforce) > F_MAX THEN
+            AbortPush "|Fz| above F_MAX";
+        ENDIF
+        IF travel > MAX_TRAVEL THEN
+            AbortPush "TCP moved more than MAX_TRAVEL";
+        ENDIF
+    ENDPROC
+
+    LOCAL PROC AbortPush(string msg)
+        abortMsg := msg;
+        RAISE ERR_FC_ABORT;
+    ENDPROC
+
+    LOCAL PROC StopForceControl()
+        IF refActive THEN
+            FCRefStop;
+            refActive := FALSE;
+        ENDIF
+        IF fcActive THEN
+            FCDeact;
+            fcActive := FALSE;
+        ENDIF
+    ENDPROC
+
+    ! Position control: move straight back along the tool Z axis.
+    LOCAL PROC Retract()
+        MoveL RelTool(CRobT(\Tool:=fcTool \WObj:=wobj0), 0, 0, -RETRACT_DIST), v20, fine, fcTool \WObj:=wobj0;
+    ENDPROC
+
+    LOCAL PROC PrintSummary()
+        IF nSamples > 0 THEN
+            TPWrite "Push samples: " \Num:=nSamples;
+            TPWrite "Mean |Fz| [N]: " \Num:=sumFz / nSamples;
+            TPWrite "Max  |Fz| [N]: " \Num:=maxFz;
+        ENDIF
+        TPWrite "Log: HOME:/" + LOG_FILE;
+    ENDPROC
+
+ENDMODULE
