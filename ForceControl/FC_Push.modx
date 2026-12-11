@@ -7,6 +7,7 @@ MODULE FC_Push
     ! installed before running on the real robot.
     !
     ! Sequence:
+    !   0. Align the tool vertically (tool Z down) at the current position.
     !   1. Position control: move to a point a few mm ABOVE the surface (fine).
     !   2. FCCalib: zero the sensor with the tool load, robot still, NOT in contact.
     !   3. FCAct:   switch to force control, force frame = tool frame.
@@ -25,11 +26,9 @@ MODULE FC_Push
     ! SEARCH_TIMEOUT, and the whole run by F_MAX.
 
     ! ---------------- Configuration ----------------
-    ! PLACEHOLDER targets and tool - teach/validate for your cell before use.
     ! "above" must be a few mm above the surface, with the tool Z axis pointing into it.
-    LOCAL CONST robtarget home  := [[-300, 150, 400], [0, 0, 1, 0], [0, 0, 0, 0], [9E9, 9E9, 9E9, 9E9, 9E9, 9E9]];
-    LOCAL CONST robtarget above := [[-400, 300, 250], [0, 0, 1, 0], [0, 0, 0, 0], [9E9, 9E9, 9E9, 9E9, 9E9, 9E9]];
-    ! The load (mass, centre of gravity) must be correct: FCCalib uses it to remove gravity.
+    LOCAL CONST robtarget home  := [[-430, -110, 400], [0, 0, 1, 0], [0, 0, 0, 0], [9E9, 9E9, 9E9, 9E9, 9E9, 9E9]];
+    LOCAL CONST robtarget above := [[-430, -110, 200], [0, 0, 1, 0], [0, 0, 0, 0], [9E9, 9E9, 9E9, 9E9, 9E9, 9E9]];
     LOCAL PERS tooldata fcTool:=[TRUE,[[0,0,117.85],[0.966,0,0,0.259]],[0.59,[0.15,0.01,57.98],[1,0,0,0],0,0,0]];
 
     LOCAL CONST num F_SEARCH := 5;          ! [N]  reference force while searching for the surface
@@ -47,7 +46,7 @@ MODULE FC_Push
     ! ---------------- Data ----------------
     LOCAL VAR iodev logFile;
     LOCAL VAR clock fcClock;
-    LOCAL VAR forcevector force;            ! [fx, fy, fz, tx, ty, tz] in N and Nm, tool frame
+    LOCAL VAR fcforcevector force;            ! [fx, fy, fz, tx, ty, tz] in N and Nm, tool frame
     LOCAL VAR pos startPos;
     LOCAL VAR num travel := 0;              ! [mm] TCP distance from startPos
     LOCAL VAR bool fcActive := FALSE;
@@ -62,6 +61,9 @@ MODULE FC_Push
 
     ! ---------------- Main ----------------
     LOCAL PROC main()
+        VAR jointtarget jHome;
+        VAR robtarget homeReached;
+
         BookErrNo ERR_FC_ABORT;
         fcActive := FALSE;
         refActive := FALSE;
@@ -69,9 +71,21 @@ MODULE FC_Push
         sumFz := 0;
         maxFz := 0;
 
+        ! 0. Turn the tool vertical (tool Z down) where the robot is, without moving the TCP.
+        ConfJ \Off;
+        AlignVertical;
+
         ! 1. Position control to the start point, stopping exactly above the surface.
+        ! ConfJ \Off: reach home with the joint solution closest to the current one.
         MoveJ home, v100, fine, fcTool;
-        MoveL above, v50, fine, fcTool;
+        ConfJ \On;
+
+        ! From home on, joint 6 must not change. Remember the home joints for the way back,
+        ! and reach "above" from the pose actually reached: same orientation and configuration,
+        ! only the position changes (only its position is used from "above").
+        jHome := CJointT();
+        homeReached := CRobT(\Tool:=fcTool \WObj:=wobj0);
+        MoveL Offs(homeReached, above.trans.x - home.trans.x, above.trans.y - home.trans.y, above.trans.z - home.trans.z), v50, fine, fcTool;
         startPos := CPos(\Tool:=fcTool \WObj:=wobj0);
 
         ! 2. Zero the sensor: robot still, tool NOT touching anything.
@@ -94,7 +108,8 @@ MODULE FC_Push
         StopForceControl;
         Close logFile;
         Retract;
-        MoveJ home, v100, fine, fcTool;
+        ! Back to exactly the same joint values as at home, joint 6 included.
+        MoveAbsJ jHome, v100, fine, fcTool;
 
         PrintSummary;
         TPWrite "Sequence finished.";
@@ -202,6 +217,21 @@ MODULE FC_Push
             FCDeact;
             fcActive := FALSE;
         ENDIF
+    ENDPROC
+
+    ! Keep the current TCP position and turn the tool vertical (tool Z pointing down).
+    ! Like the FlexPendant "Align" function, but in the program.
+    ! The tool turns around the TCP: check there is room for it before running.
+    LOCAL PROC AlignVertical()
+        VAR robtarget aligned;
+        VAR num yaw;
+
+        ! Keep the tool's current rotation around the vertical axis (yaw), so joint 6
+        ! only tilts the tool and does not spin it.
+        aligned := CRobT(\Tool:=fcTool \WObj:=wobj0);
+        yaw := EulerZYX(\Z, aligned.rot);
+        aligned.rot := OrientZYX(yaw, 0, 180);  ! tool Z pointing down
+        MoveJ aligned, v50, fine, fcTool \WObj:=wobj0;
     ENDPROC
 
     ! Position control: move straight back along the tool Z axis.
