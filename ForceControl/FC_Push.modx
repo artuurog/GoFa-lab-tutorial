@@ -27,17 +27,17 @@ MODULE FC_Push
 
     ! ---------------- Configuration ----------------
     ! "above" must be a few mm above the surface, with the tool Z axis pointing into it.
-    LOCAL CONST robtarget home  := [[-430, -110, 400], [0, 0, 1, 0], [0, 0, 0, 0], [9E9, 9E9, 9E9, 9E9, 9E9, 9E9]];
-    LOCAL CONST robtarget above := [[-430, -110, 200], [0, 0, 1, 0], [0, 0, 0, 0], [9E9, 9E9, 9E9, 9E9, 9E9, 9E9]];
+    LOCAL CONST robtarget home  := [[-430, -110, 300], [0, 0, 1, 0], [0, 0, 0, 0], [9E9, 9E9, 9E9, 9E9, 9E9, 9E9]];
+    LOCAL CONST robtarget above := [[-430, -110, 100], [0, 0, 1, 0], [0, 0, 0, 0], [9E9, 9E9, 9E9, 9E9, 9E9, 9E9]];
     LOCAL PERS tooldata fcTool:=[TRUE,[[0,0,117.85],[0.966,0,0,0.259]],[0.59,[0.15,0.01,57.98],[1,0,0,0],0,0,0]];
 
     LOCAL CONST num F_SEARCH := 5;          ! [N]  reference force while searching for the surface
     LOCAL CONST num F_CONTACT := 3;         ! [N]  measured |Fz| that counts as contact (< F_SEARCH)
     LOCAL CONST num F_PUSH := 20;           ! [N]  reference force while pushing
-    LOCAL CONST num F_MAX := 40;            ! [N]  abort if the measured |Fz| exceeds this
+    LOCAL CONST num F_MAX := 60;            ! [N]  abort if the measured |Fz| exceeds this
     LOCAL CONST num MAX_TRAVEL := 30;       ! [mm] abort if the TCP moves further than this from "above"
-    LOCAL CONST num SEARCH_TIMEOUT := 10;   ! [s]  abort if no contact within this time
-    LOCAL CONST num HOLD_TIME := 3;         ! [s]  duration of the push
+    LOCAL CONST num SEARCH_TIMEOUT := 30;   ! [s]  abort if no contact within this time
+    LOCAL CONST num HOLD_TIME := 5;         ! [s]  duration of the push
     LOCAL CONST num SETTLE_TIME := 0.5;     ! [s]  start of the push left out of the statistics
     LOCAL CONST num SAMPLE_TIME := 0.02;    ! [s]  wait between samples (the real rate is lower: see t_s)
     LOCAL CONST num RETRACT_DIST := 20;     ! [mm] retract along -Z tool after the push
@@ -226,11 +226,9 @@ MODULE FC_Push
         VAR robtarget aligned;
         VAR num yaw;
 
-        ! Keep the tool's current rotation around the vertical axis (yaw), so joint 6
-        ! only tilts the tool and does not spin it.
         aligned := CRobT(\Tool:=fcTool \WObj:=wobj0);
-        yaw := EulerZYX(\Z, aligned.rot);
-        aligned.rot := OrientZYX(yaw, 0, 180);  ! tool Z pointing down
+!        yaw := EulerZYX(\Z, aligned.rot);
+        aligned.rot := OrientZYX(0, 0, 180);  ! tool Z pointing down
         MoveJ aligned, v50, fine, fcTool \WObj:=wobj0;
     ENDPROC
 
